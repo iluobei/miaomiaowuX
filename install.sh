@@ -10,24 +10,14 @@ GITHUB_REPO="iluobei/miaomiaowuX"
 VERSION="${MMWX_VERSION:-}"  # 为空时自动获取最新版本
 RELEASE_CHANNEL="${MMWX_RELEASE_CHANNEL:-stable}" # stable | prerelease
 BINARY_NAME=""  # 将根据架构自动设置
-GUARD_BINARY_NAME=""
 INSTALL_DIR="/usr/local/bin"
 SERVICE_NAME="mmwx"
 GUARD_SERVICE_NAME="mmwx-guard-master"
 GUARD_BINARY_PATH="$INSTALL_DIR/mmwx-guardd-master"
 RELEASE_ASSET_BASE="${MMWX_RELEASE_ASSET_BASE:-}"
-GUARD_DOWNLOAD_BASE="${MMWX_GUARD_DOWNLOAD_BASE:-https://dl.miaomiaowux.com/mmwx-guard}"
-GUARD_RELEASE="${MMWX_GUARD_RELEASE:-}"
 GUARD_STATE_DIR="/var/lib/mmwx-guard-master"
-GUARD_SOCKET="/run/mmwx-guard/guard.sock"
 GUARD_MANIFEST_DIR="/usr/local/share/mmwx-guard"
 GUARD_MANIFEST_PATH="$GUARD_MANIFEST_DIR/master.manifest"
-# Action Guard 默认不装(与二进制 guardclient.Enforced() 一致):仅 MMWX_ACTION_GUARD=required
-# 时才下载/安装 guard-master 守护进程、建 mmwx-guard-master.service、注入 MMWX_GUARD_SOCKET。
-case "$(printf '%s' "${MMWX_ACTION_GUARD:-}" | tr 'A-Z' 'a-z')" in
-    required|1|true|enforce|on) GUARD_REQUIRED=1 ;;
-    *) GUARD_REQUIRED=0 ;;
-esac
 DATA_DIR="/etc/mmwx"
 CONFIG_DIR="/etc/mmwx"
 SERVICE_MANAGER=""
@@ -427,12 +417,10 @@ check_architecture() {
     case "$ARCH" in
         x86_64|amd64)
             BINARY_NAME="mmwx-linux-amd64"
-            GUARD_BINARY_NAME="mmwx-guardd-master-linux-amd64"
             echo_info "使用 AMD64 版本"
             ;;
         aarch64|arm64)
             BINARY_NAME="mmwx-linux-arm64"
-            GUARD_BINARY_NAME="mmwx-guardd-master-linux-arm64"
             echo_info "使用 ARM64 版本"
             ;;
         *)
@@ -483,57 +471,34 @@ detect_service_manager() {
 service_stop() {
     if [ "$SERVICE_MANAGER" = "systemd" ]; then
         systemctl stop "${SERVICE_NAME}.service" || true
-        systemctl stop "${GUARD_SERVICE_NAME}.service" 2>/dev/null || true
     elif [ "$SERVICE_MANAGER" = "openrc" ]; then
         rc-service "$SERVICE_NAME" stop || true
-        rc-service "$GUARD_SERVICE_NAME" stop 2>/dev/null || true
     else
         if [ -f "/run/${SERVICE_NAME}.pid" ]; then
             kill "$(cat "/run/${SERVICE_NAME}.pid")" 2>/dev/null || true
             rm -f "/run/${SERVICE_NAME}.pid"
-        fi
-        if [ -s "/run/${GUARD_SERVICE_NAME}.pid" ]; then
-            kill "$(cat "/run/${GUARD_SERVICE_NAME}.pid")" 2>/dev/null || true
-            rm -f "/run/${GUARD_SERVICE_NAME}.pid"
         fi
     fi
 }
 
 service_start() {
     if [ "$SERVICE_MANAGER" = "systemd" ]; then
-        [ "$GUARD_REQUIRED" != "1" ] || systemctl start "${GUARD_SERVICE_NAME}.service"
         systemctl start "${SERVICE_NAME}.service"
     elif [ "$SERVICE_MANAGER" = "openrc" ]; then
-        [ "$GUARD_REQUIRED" != "1" ] || rc-service "$GUARD_SERVICE_NAME" start
         rc-service "$SERVICE_NAME" start
     else
-        mkdir -p /var/log "$GUARD_STATE_DIR" "$(dirname "$GUARD_SOCKET")"
-        if [ "$GUARD_REQUIRED" = "1" ]; then
-            start-stop-daemon --start --background --make-pidfile --pidfile "/run/${GUARD_SERVICE_NAME}.pid" \
-                --chdir "$GUARD_STATE_DIR" --exec "$GUARD_BINARY_PATH" -- \
-                --role master --socket "$GUARD_SOCKET" --state-dir "$GUARD_STATE_DIR" --manifest "$GUARD_MANIFEST_PATH"
-            local guard_ready="false"
-            for _ in $(seq 1 30); do
-                if [ -S "$GUARD_SOCKET" ]; then guard_ready="true"; break; fi
-                sleep 1
-            done
-            [ "$guard_ready" = "true" ] || { echo_error "授权守护进程未能创建 Unix Socket"; return 1; }
-        fi
-        local guard_env=""
-        [ "$GUARD_REQUIRED" != "1" ] || guard_env="MMWX_GUARD_SOCKET=$GUARD_SOCKET"
+        mkdir -p /var/log
         start-stop-daemon --start --background --make-pidfile --pidfile "/run/${SERVICE_NAME}.pid" \
             --chdir "$DATA_DIR" --exec /usr/bin/env -- \
             PORT="$(configured_port)" MMWX_DATA_DIR="$DATA_DIR/data" LOG_LEVEL=info \
-            $guard_env "$INSTALL_DIR/$SERVICE_NAME"
+            "$INSTALL_DIR/$SERVICE_NAME"
     fi
 }
 
 service_enable() {
     if [ "$SERVICE_MANAGER" = "systemd" ]; then
-        [ "$GUARD_REQUIRED" != "1" ] || systemctl enable "${GUARD_SERVICE_NAME}.service"
         systemctl enable "${SERVICE_NAME}.service"
     elif [ "$SERVICE_MANAGER" = "openrc" ]; then
-        [ "$GUARD_REQUIRED" != "1" ] || rc-update add "$GUARD_SERVICE_NAME" default >/dev/null
         rc-update add "$SERVICE_NAME" default >/dev/null
     else
         echo_warn "当前环境没有运行 init 系统，服务已使用后台进程启动；系统重启后需重新执行安装命令"
@@ -552,26 +517,11 @@ service_disable() {
 
 service_is_active() {
     if [ "$SERVICE_MANAGER" = "systemd" ]; then
-        if [ "$GUARD_REQUIRED" != "1" ]; then
-            systemctl is-active --quiet "${SERVICE_NAME}.service"
-            return $?
-        fi
-        systemctl is-active --quiet "${GUARD_SERVICE_NAME}.service" && \
-            systemctl is-active --quiet "${SERVICE_NAME}.service"
+        systemctl is-active --quiet "${SERVICE_NAME}.service"
     elif [ "$SERVICE_MANAGER" = "openrc" ]; then
-        if [ "$GUARD_REQUIRED" != "1" ]; then
-            rc-service "$SERVICE_NAME" status >/dev/null 2>&1
-            return $?
-        fi
-        rc-service "$GUARD_SERVICE_NAME" status >/dev/null 2>&1 && \
-            rc-service "$SERVICE_NAME" status >/dev/null 2>&1
+        rc-service "$SERVICE_NAME" status >/dev/null 2>&1
     else
-        if [ "$GUARD_REQUIRED" != "1" ]; then
-            [ -s "/run/${SERVICE_NAME}.pid" ] && kill -0 "$(cat "/run/${SERVICE_NAME}.pid")" 2>/dev/null
-            return $?
-        fi
-        [ -s "/run/${GUARD_SERVICE_NAME}.pid" ] && kill -0 "$(cat "/run/${GUARD_SERVICE_NAME}.pid")" 2>/dev/null && \
-            [ -s "/run/${SERVICE_NAME}.pid" ] && kill -0 "$(cat "/run/${SERVICE_NAME}.pid")" 2>/dev/null
+        [ -s "/run/${SERVICE_NAME}.pid" ] && kill -0 "$(cat "/run/${SERVICE_NAME}.pid")" 2>/dev/null
     fi
 }
 
@@ -649,79 +599,6 @@ download_binary() {
     echo_info "主控下载完成"
 }
 
-download_guard_artifacts() {
-    # 默认不强制 Guard 时整段跳过(install_guard_artifacts/create_action_guard_service 已各自早返回),
-    # 三处调用(install/update/reinstall)因此在默认模式下变 no-op,不下载/不验签 guard。
-    [ "$GUARD_REQUIRED" = "1" ] || { echo_info "Action Guard 未强制启用，跳过授权守护进程安装"; return 0; }
-    echo_info "下载并验证 MMWX 授权守护进程..."
-    prepare_staging
-
-    # v0.4.7 是引入 Guard 之前最后一个正式版本：它没有发布调用方清单，
-    # 也不认识 __verify-update。先探测清单，避免拿旧二进制执行新隐藏命令
-    # 后把安装器永久卡在“启动了第二个主控”的状态。仅对这个精确版本兼容，
-    # 新版本缺少清单仍然按供应链错误拒绝安装。
-    GUARD_MANIFEST_NAME="mmwx-master-linux-$([ "$ARCH" = "x86_64" ] || [ "$ARCH" = "amd64" ] && echo amd64 || echo arm64).manifest"
-    if ! download_asset "$(release_asset_url "$GUARD_MANIFEST_NAME")" \
-        "$STAGING_DIR/$GUARD_MANIFEST_NAME" "主控签名清单"; then
-        if [ "$VERSION" = "v0.4.7" ] || [ "$VERSION" = "0.4.7" ]; then
-            GUARD_REQUIRED=0
-            echo_warn "v0.4.7 不包含 Guard 清单，将按旧版兼容模式安装；升级后会自动启用 Guard"
-            return 0
-        fi
-        echo_error "$VERSION 缺少主控签名清单，已拒绝不完整安装"
-        exit 1
-    fi
-
-    local metadata_base="${GUARD_DOWNLOAD_BASE%/}"
-    if [ -n "$GUARD_RELEASE" ]; then
-        metadata_base="$metadata_base/releases/$GUARD_RELEASE"
-    fi
-    download_asset "$metadata_base/version.json" "$STAGING_DIR/guard-version.json" "Guard 版本元数据" || {
-        echo_error "无法下载 Guard 版本元数据"
-        exit 1
-    }
-    download_asset "$metadata_base/version.json.sig" "$STAGING_DIR/guard-version.json.sig" "Guard 元数据签名" || {
-        echo_error "无法下载 Guard 元数据签名"
-        exit 1
-    }
-    if ! "$STAGING_DIR/$BINARY_NAME" __verify-update \
-        "$STAGING_DIR/guard-version.json" "$STAGING_DIR/guard-version.json.sig"; then
-        echo_error "Guard 版本元数据签名验证失败"
-        exit 1
-    fi
-
-    local metadata_release
-    metadata_release=$(jq -r 'select(.protected == true and .protector == "garble" and .secret_injection == "xor-shares-v1") | .release // empty' \
-        "$STAGING_DIR/guard-version.json")
-    case "$metadata_release" in
-        v[0-9]*.[0-9]*.[0-9]*) ;;
-        *) echo_error "Guard 元数据不是受认可的 Garble/XOR 分片版本"; exit 1 ;;
-    esac
-    if [ -n "$GUARD_RELEASE" ] && [ "$metadata_release" != "$GUARD_RELEASE" ]; then
-        echo_error "Guard 元数据版本不匹配: 期望 $GUARD_RELEASE，实际 $metadata_release"
-        exit 1
-    fi
-    GUARD_RELEASE="$metadata_release"
-
-    local immutable_base="${GUARD_DOWNLOAD_BASE%/}/releases/$GUARD_RELEASE"
-    download_asset "$immutable_base/$GUARD_BINARY_NAME" "$STAGING_DIR/$GUARD_BINARY_NAME" "Guard 二进制" || exit 1
-    download_asset "$immutable_base/$GUARD_BINARY_NAME.sig" "$STAGING_DIR/$GUARD_BINARY_NAME.sig" "Guard 二进制签名" || exit 1
-    if ! "$STAGING_DIR/$BINARY_NAME" __verify-update \
-        "$STAGING_DIR/$GUARD_BINARY_NAME" "$STAGING_DIR/$GUARD_BINARY_NAME.sig"; then
-        echo_error "Guard 二进制签名验证失败"
-        exit 1
-    fi
-
-    chmod 0755 "$STAGING_DIR/$GUARD_BINARY_NAME"
-    if ! "$STAGING_DIR/$GUARD_BINARY_NAME" --role master \
-        --manifest "$STAGING_DIR/$GUARD_MANIFEST_NAME" \
-        --verify-manifest-for "$STAGING_DIR/$BINARY_NAME"; then
-        echo_error "主控二进制与官方签名清单不匹配"
-        exit 1
-    fi
-    echo_info "Guard $GUARD_RELEASE 下载、元数据验签、二进制验签和调用方清单验证完成"
-}
-
 # 安装二进制文件
 install_binary() {
     echo_info "安装二进制文件..."
@@ -730,85 +607,14 @@ install_binary() {
     echo_info "已安装到 $INSTALL_DIR/$SERVICE_NAME"
 }
 
-install_guard_artifacts() {
-    [ "$GUARD_REQUIRED" = "1" ] || return 0
-    echo_info "安装授权守护进程与主控签名清单..."
-    mkdir -p "$GUARD_MANIFEST_DIR"
-    install -m 0755 "$STAGING_DIR/$GUARD_BINARY_NAME" "$GUARD_BINARY_PATH.new"
-    install -m 0644 "$STAGING_DIR/$GUARD_MANIFEST_NAME" "$GUARD_MANIFEST_PATH.new"
-    mv -f "$GUARD_BINARY_PATH.new" "$GUARD_BINARY_PATH"
-    mv -f "$GUARD_MANIFEST_PATH.new" "$GUARD_MANIFEST_PATH"
-    echo_info "授权守护进程已安装到 $GUARD_BINARY_PATH"
-}
-
 # 创建数据目录
 create_directories() {
     echo_info "创建数据目录..."
     mkdir -p "$DATA_DIR"
     mkdir -p "$DATA_DIR/data"
     mkdir -p "$CONFIG_DIR"
-    mkdir -p "$GUARD_STATE_DIR" "$GUARD_MANIFEST_DIR"
     chmod 755 "$DATA_DIR"
     chmod 755 "$CONFIG_DIR"
-    chmod 700 "$GUARD_STATE_DIR"
-}
-
-create_action_guard_service() {
-    [ "$GUARD_REQUIRED" = "1" ] || return 0
-    if [ "$SERVICE_MANAGER" = "systemd" ]; then
-        cat > "/etc/systemd/system/${GUARD_SERVICE_NAME}.service" <<EOF
-[Unit]
-Description=MMWX Master Authorization Guard
-After=network-online.target
-Wants=network-online.target
-Before=${SERVICE_NAME}.service
-
-[Service]
-Type=simple
-ExecStart=$GUARD_BINARY_PATH --role master --socket $GUARD_SOCKET --state-dir $GUARD_STATE_DIR --manifest $GUARD_MANIFEST_PATH
-Restart=always
-RestartSec=3
-RuntimeDirectory=mmwx-guard
-RuntimeDirectoryMode=0750
-NoNewPrivileges=true
-PrivateTmp=true
-ProtectSystem=strict
-ReadWritePaths=$GUARD_STATE_DIR /run/mmwx-guard
-
-[Install]
-WantedBy=multi-user.target
-EOF
-        mkdir -p "/etc/systemd/system/${SERVICE_NAME}.service.d"
-        cat > "/etc/systemd/system/${SERVICE_NAME}.service.d/action-guard.conf" <<EOF
-[Unit]
-Wants=${GUARD_SERVICE_NAME}.service
-After=${GUARD_SERVICE_NAME}.service
-
-[Service]
-Environment="MMWX_GUARD_SOCKET=$GUARD_SOCKET"
-EOF
-    elif [ "$SERVICE_MANAGER" = "openrc" ]; then
-        cat > "/etc/init.d/${GUARD_SERVICE_NAME}" <<EOF
-#!/sbin/openrc-run
-name="MMWX Master Authorization Guard"
-command="$GUARD_BINARY_PATH"
-command_args="--role master --socket $GUARD_SOCKET --state-dir $GUARD_STATE_DIR --manifest $GUARD_MANIFEST_PATH"
-supervisor="supervise-daemon"
-respawn_delay=3
-respawn_max=0
-depend() { need net; before $SERVICE_NAME; }
-start_pre() { checkpath -d -m 0750 "$(dirname "$GUARD_SOCKET")"; checkpath -d -m 0700 "$GUARD_STATE_DIR"; }
-EOF
-        chmod 0755 "/etc/init.d/${GUARD_SERVICE_NAME}"
-        sed -i '/^MMWX_ACTION_GUARD=/d; /^MMWX_GUARD_SOCKET=/d' "/etc/conf.d/${SERVICE_NAME}"
-        cat >> "/etc/conf.d/${SERVICE_NAME}" <<EOF
-MMWX_GUARD_SOCKET="$GUARD_SOCKET"
-EOF
-        if ! grep -q 'export .*MMWX_GUARD_SOCKET' "/etc/init.d/${SERVICE_NAME}"; then
-            sed -i 's/export PORT MMWX_DATA_DIR LOG_LEVEL/export PORT MMWX_DATA_DIR LOG_LEVEL MMWX_GUARD_SOCKET/' "/etc/init.d/${SERVICE_NAME}"
-        fi
-    fi
-    service_reload_manager
 }
 
 # 创建 systemd / OpenRC 服务
@@ -901,18 +707,12 @@ start_service() {
     service_start
     sleep 2
 
-    if [ "$GUARD_REQUIRED" != "1" ] && service_is_active; then
-        echo_info "主控服务已按旧版兼容模式启动！"
+    if service_is_active; then
+        echo_info "主控服务已启动"
         return 0
     fi
-    if service_is_active && MMWX_GUARD_SOCKET="$GUARD_SOCKET" \
-        "$INSTALL_DIR/$SERVICE_NAME" __guard-self-test >/dev/null 2>&1; then
-        echo_info "主控与 Guard 服务启动并完成调用方验证！"
-        return 0
-    else
-        echo_error "主控或 Guard 启动/调用方验证失败"
-        return 1
-    fi
+    echo_error "主控启动失败"
+    return 1
 }
 
 # 显示状态
@@ -974,9 +774,8 @@ update_service() {
     echo_info "目标版本: $VERSION"
     echo ""
 
-    # 先完整下载和验签，避免慢网络导致服务长时间离线。
+    # 先完整下载，避免慢网络导致服务长时间离线。
     download_binary
-    download_guard_artifacts
 
     # 询问是否修改端口（支持非交互式环境）
     CURRENT_PORT=$(configured_port)
@@ -1016,33 +815,17 @@ update_service() {
     echo_info "停止服务..."
     service_stop
 
-    local had_guard="false" had_manifest="false"
     echo_info "备份当前版本..."
     cp -p "$INSTALL_DIR/$SERVICE_NAME" "$INSTALL_DIR/${SERVICE_NAME}.bak"
-    if [ -f "$GUARD_BINARY_PATH" ]; then
-        cp -p "$GUARD_BINARY_PATH" "$GUARD_BINARY_PATH.bak"
-        had_guard="true"
-    else
-        rm -f "$GUARD_BINARY_PATH.bak"
-    fi
-    if [ -f "$GUARD_MANIFEST_PATH" ]; then
-        cp -p "$GUARD_MANIFEST_PATH" "$GUARD_MANIFEST_PATH.bak"
-        had_manifest="true"
-    else
-        rm -f "$GUARD_MANIFEST_PATH.bak"
-    fi
-
     create_directories
-    install_guard_artifacts
     install_binary
-    create_action_guard_service
     service_reload_manager
 
     # 启动服务
     if start_service; then
         echo "$VERSION" > "$DATA_DIR/.version"
         save_release_channel
-        rm -f "$INSTALL_DIR/${SERVICE_NAME}.bak" "$GUARD_BINARY_PATH.bak" "$GUARD_MANIFEST_PATH.bak"
+        rm -f "$INSTALL_DIR/${SERVICE_NAME}.bak"
         echo ""
         echo "======================================"
         echo_info "更新完成！"
@@ -1055,28 +838,7 @@ update_service() {
         echo_error "更新后服务启动失败，正在回滚..."
         service_stop
         mv -f "$INSTALL_DIR/${SERVICE_NAME}.bak" "$INSTALL_DIR/$SERVICE_NAME"
-        if [ "$had_guard" = "true" ]; then
-            mv -f "$GUARD_BINARY_PATH.bak" "$GUARD_BINARY_PATH"
-        else
-            rm -f "$GUARD_BINARY_PATH"
-        fi
-        if [ "$had_manifest" = "true" ]; then
-            mv -f "$GUARD_MANIFEST_PATH.bak" "$GUARD_MANIFEST_PATH"
-        else
-            rm -f "$GUARD_MANIFEST_PATH"
-        fi
-        if [ "$had_guard" = "true" ]; then
-            service_start || true
-        elif [ "$SERVICE_MANAGER" = "systemd" ]; then
-            rm -f "/etc/systemd/system/${GUARD_SERVICE_NAME}.service" \
-                "/etc/systemd/system/${SERVICE_NAME}.service.d/action-guard.conf"
-            systemctl daemon-reload
-            systemctl start "${SERVICE_NAME}.service" || true
-        elif [ "$SERVICE_MANAGER" = "openrc" ]; then
-            rc-update del "$GUARD_SERVICE_NAME" default >/dev/null 2>&1 || true
-            rm -f "/etc/init.d/${GUARD_SERVICE_NAME}"
-            rc-service "$SERVICE_NAME" start || true
-        fi
+        service_start || true
         echo_error "已回滚到之前版本，请查看服务日志"
         exit 1
     fi
@@ -1103,6 +865,12 @@ uninstall_service() {
     # 停止并禁用服务
     echo_info "停止并禁用服务..."
     service_stop
+    # Remove obsolete services only when explicitly uninstalling.
+    if [ "$SERVICE_MANAGER" = "systemd" ]; then
+        systemctl stop "${GUARD_SERVICE_NAME}.service" 2>/dev/null || true
+    elif [ "$SERVICE_MANAGER" = "openrc" ]; then
+        rc-service "$GUARD_SERVICE_NAME" stop 2>/dev/null || true
+    fi
     service_disable
     echo_info "✓ 服务已停止"
     echo ""
@@ -1186,7 +954,6 @@ reinstall_service() {
     echo ""
 
     download_binary
-    download_guard_artifacts
 
     # 停止已有服务
     if service_is_active; then
@@ -1194,33 +961,22 @@ reinstall_service() {
         service_stop
     fi
 
-    local had_master="false" had_guard="false" had_manifest="false"
+    local had_master="false"
     # 备份当前二进制文件
     if [ -f "$INSTALL_DIR/$SERVICE_NAME" ]; then
         echo_info "备份当前版本..."
         cp -p "$INSTALL_DIR/$SERVICE_NAME" "$INSTALL_DIR/${SERVICE_NAME}.bak"
         had_master="true"
     fi
-    if [ -f "$GUARD_BINARY_PATH" ]; then
-        cp -p "$GUARD_BINARY_PATH" "$GUARD_BINARY_PATH.bak"
-        had_guard="true"
-    fi
-    if [ -f "$GUARD_MANIFEST_PATH" ]; then
-        cp -p "$GUARD_MANIFEST_PATH" "$GUARD_MANIFEST_PATH.bak"
-        had_manifest="true"
-    fi
-
     # 全量覆盖：下载、安装、重建目录和服务
     create_directories
-    install_guard_artifacts
     install_binary
     create_systemd_service
-    create_action_guard_service
 
     if start_service; then
         echo "$VERSION" > "$DATA_DIR/.version"
         save_release_channel
-        rm -f "$INSTALL_DIR/${SERVICE_NAME}.bak" "$GUARD_BINARY_PATH.bak" "$GUARD_MANIFEST_PATH.bak"
+        rm -f "$INSTALL_DIR/${SERVICE_NAME}.bak"
         show_status
         echo_info "覆盖安装完成！数据已保留。"
         echo ""
@@ -1232,17 +988,7 @@ reinstall_service() {
         else
             rm -f "$INSTALL_DIR/$SERVICE_NAME"
         fi
-        if [ "$had_guard" = "true" ]; then
-            mv -f "$GUARD_BINARY_PATH.bak" "$GUARD_BINARY_PATH"
-        else
-            rm -f "$GUARD_BINARY_PATH"
-        fi
-        if [ "$had_manifest" = "true" ]; then
-            mv -f "$GUARD_MANIFEST_PATH.bak" "$GUARD_MANIFEST_PATH"
-        else
-            rm -f "$GUARD_MANIFEST_PATH"
-        fi
-        if [ "$had_master" = "true" ] && [ "$had_guard" = "true" ]; then
+        if [ "$had_master" = "true" ]; then
             service_start || true
         fi
         echo_error "已回滚到之前版本"
@@ -1254,6 +1000,20 @@ reinstall_service() {
 # 主函数
 main() {
     MODE="${1:-install}"
+    if [ "$MODE" != uninstall ]; then
+        case "$(printf '%s' "${MMWX_ACTION_GUARD:-}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')" in
+            required|1|true|enforce|on)
+                echo "ERROR: Action Guard 已停用，不能满足原有强制配置。请先核对部署策略。" >&2
+                exit 1 ;;
+        esac
+        # Do not start a legacy dependency implicitly through an old service unit.
+        if [ -e "/etc/systemd/system/${SERVICE_NAME}.service.d/action-guard.conf" ] ||
+           grep -Eiq '(^|[[:space:]"])MMWX_ACTION_GUARD=[^[:alnum:]]*(required|1|true|enforce|on)([^[:alnum:]]|$)|^(Wants|Requires)=.*mmwx-guard-master' \
+              "/etc/systemd/system/${SERVICE_NAME}.service" "/etc/systemd/system/${SERVICE_NAME}.service.d/"*.conf "/etc/conf.d/${SERVICE_NAME}" "/etc/init.d/${SERVICE_NAME}" 2>/dev/null; then
+            echo_error "存在旧版 Action Guard 服务依赖，请先核对原服务配置"
+            exit 1
+        fi
+    fi
     if [ "$MODE" = "prerelease" ]; then
         RELEASE_CHANNEL="prerelease"
         if [ -f "$INSTALL_DIR/$SERVICE_NAME" ]; then
@@ -1304,15 +1064,12 @@ main() {
         detect_service_manager
         get_latest_version
         download_binary
-        download_guard_artifacts
         create_directories
-        install_guard_artifacts
         install_binary
         if [ "$DATABASE_MODE" = "postgres" ]; then
             configure_native_postgres
         fi
         create_systemd_service
-        create_action_guard_service
 
         if start_service; then
             echo "$VERSION" > "$DATA_DIR/.version"
@@ -1322,10 +1079,7 @@ main() {
             service_stop
             service_disable
             rm -f "/etc/systemd/system/${SERVICE_NAME}.service" \
-                "/etc/systemd/system/${GUARD_SERVICE_NAME}.service" \
-                "/etc/systemd/system/${SERVICE_NAME}.service.d/action-guard.conf" \
-                "/etc/init.d/${SERVICE_NAME}" "/etc/init.d/${GUARD_SERVICE_NAME}" "/etc/conf.d/${SERVICE_NAME}" \
-                "$INSTALL_DIR/$SERVICE_NAME" "$GUARD_BINARY_PATH" "$GUARD_MANIFEST_PATH"
+                "/etc/init.d/${SERVICE_NAME}" "/etc/conf.d/${SERVICE_NAME}" "$INSTALL_DIR/$SERVICE_NAME"
             service_reload_manager
             echo_error "安装过程中出现错误，请查看 $SERVICE_MANAGER 服务日志"
             exit 1
