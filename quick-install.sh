@@ -2,7 +2,7 @@
 # 妙妙屋 X 便携安装。仅管理当前目录中由本脚本安装的实例。
 set -eo pipefail
 
-VERSION="v0.6.8-beta.10"
+VERSION="v0.6.8-beta.11"
 GITHUB_REPO="iluobei/miaomiaowuX"
 SCRIPT_URL="https://raw.githubusercontent.com/$GITHUB_REPO/main/quick-install.sh"
 RELEASE_URL="https://github.com/$GITHUB_REPO/releases/download/$VERSION"
