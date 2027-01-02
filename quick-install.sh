@@ -1,30 +1,84 @@
 #!/bin/bash
-# 妙妙屋 - 一键安装命令（简化版）
+# 妙妙屋 X 便携安装。仅管理当前目录中由本脚本安装的实例。
+set -eo pipefail
 
-set -e
-
-VERSION="v0.6.8-beta.9"
-GITHUB_REPO="Jimleerx/miaomiaowu"
+VERSION="v0.6.8-beta.10"
+GITHUB_REPO="iluobei/miaomiaowuX"
+SCRIPT_URL="https://raw.githubusercontent.com/$GITHUB_REPO/main/quick-install.sh"
+RELEASE_URL="https://github.com/$GITHUB_REPO/releases/download/$VERSION"
 VERSION_FILE=".version"
 PORT_FILE=".port"
+PRODUCT_FILE=".mmwx-quick"
+PID_FILE=".mmwx.pid"
+STAGE=""
 
-# 检测系统架构
-ARCH=$(uname -m)
-case "$ARCH" in
-    x86_64|amd64)
-        BINARY_NAME="mmw-linux-amd64"
-        ;;
-    aarch64|arm64)
-        BINARY_NAME="mmw-linux-arm64"
-        ;;
-    *)
-        echo "❌ 不支持的架构: $ARCH"
-        echo "支持的架构: x86_64 (amd64), aarch64 (arm64)"
-        exit 1
-        ;;
-esac
+fail() {
+    echo "错误：$*" >&2
+    exit 1
+}
 
-DOWNLOAD_URL="https://github.com/${GITHUB_REPO}/releases/download/${VERSION}/${BINARY_NAME}"
+# 动作共用入口，先核对产品，再联网、创建文件或操作进程。
+# .version 和 .port 两个产品都有，不能拿它们推断这是妙妙屋 X。
+check_installation() {
+    local action="$1" path
+    for path in mmw mmw.bak mmw.log mmw.pid .mmw.pid .mmw-quick mmw-linux-amd64 mmw-linux-arm64 mmw.db data/mmw.db; do
+        if [ -e "$path" ] || [ -L "$path" ]; then
+            fail "发现旧版妙妙屋（mmw）。不支持直接升级到妙妙屋 X。请保留旧目录及备份，在空目录单独安装妙妙屋 X。"
+        fi
+    done
+    for path in "$PRODUCT_FILE" "$VERSION_FILE" "$PORT_FILE" "$PID_FILE" mmwx mmwx.bak mmwx.log; do
+        if [ -L "$path" ] || { [ -e "$path" ] && [ ! -f "$path" ]; }; then
+            fail "安装文件异常（${path}），已停止。"
+        fi
+    done
+    for path in data subscribes; do
+        if [ -L "$path" ] || { [ -e "$path" ] && [ ! -d "$path" ]; }; then
+            fail "请勿在当前目录使用外部数据路径（${path}）。"
+        fi
+    done
+
+    if [ -f "$PRODUCT_FILE" ]; then
+        [ "$(cat "$PRODUCT_FILE")" = "$GITHUB_REPO" ] || fail "无法确认产品归属，已停止。"
+    elif [ "$action" != install ]; then
+        fail "当前目录没有妙妙屋 X 快速安装标记。请使用原安装方式管理。"
+    else
+        for path in mmwx mmwx.bak mmwx.log "$PID_FILE" "$VERSION_FILE" "$PORT_FILE" data subscribes mmwx.db; do
+            [ ! -e "$path" ] || fail "发现已有程序或数据（${path}），无法确认产品归属。请在空目录安装。"
+        done
+    fi
+    if [ "$action" = install ]; then
+        [ ! -e mmwx ] && [ ! -e "$PID_FILE" ] || fail "此处已安装妙妙屋 X，请使用 update。"
+    else
+        [ -x ./mmwx ] || fail "没有找到可运行的妙妙屋 X（mmwx）。"
+    fi
+}
+
+download() {
+    if command -v curl >/dev/null; then
+        curl -fsSL --proto '=https' --retry 3 --connect-timeout 15 --max-time 300 -o "$2" "$1"
+    else
+        wget -q -O "$2" "$1"
+    fi
+}
+
+stage_release() {
+    local checksum
+    case "$(uname -m)" in
+        x86_64|amd64) BINARY_NAME=mmwx-linux-amd64 ;;
+        aarch64|arm64) BINARY_NAME=mmwx-linux-arm64 ;;
+        *) fail "仅支持 Linux amd64 和 arm64。" ;;
+    esac
+    STAGE=$(mktemp -d ./.mmwx-download.XXXXXXXX)
+    trap 'rm -rf -- "$STAGE"' EXIT
+    echo "正在下载妙妙屋 X ${VERSION}（${BINARY_NAME}）"
+    download "$RELEASE_URL/checksums.txt" "$STAGE/checksums.txt"
+    checksum=$(awk -v name="$BINARY_NAME" '$2 == name {print $1}' "$STAGE/checksums.txt")
+    [[ "$checksum" =~ ^[0-9a-f]{64}$ ]] || fail "发布清单中没有唯一的 $BINARY_NAME 校验值。"
+    download "$RELEASE_URL/$BINARY_NAME" "$STAGE/mmwx"
+    [ -s "$STAGE/mmwx" ] || fail "程序下载不完整。"
+    printf '%s  %s\n' "$checksum" "$STAGE/mmwx" | sha256sum -c - >/dev/null || fail "程序校验失败，已保留现有安装。"
+    chmod 755 "$STAGE/mmwx"
+}
 
 # ask_port 问端口。优先走 /dev/tty,这样 `curl … | bash` 也能问 —— 那种写法下 stdin 是
 # 管道、[ -t 0 ] 为假,但键盘其实还接着,以前一律闷头用默认值,用户没有机会改端口。
@@ -58,7 +112,7 @@ outer_tty() {
     up="$PPID"
     for _ in 1 2 3 4 5 6 7 8; do
         [ -n "$up" ] && [ -d "/proc/$up" ] || return 0
-        dev="$(readlink /proc/$up/fd/0 2>/dev/null)"
+        dev="$(readlink "/proc/$up/fd/0" 2>/dev/null)"
         case "$dev" in
             /dev/pts/*|/dev/tty[0-9]*|/dev/ttyS*)
                 if [ "$dev" != "$self" ] && [ -c "$dev" ] && [ -r "$dev" ]; then
@@ -74,9 +128,6 @@ outer_tty() {
     return 0
 }
 
-# 这个脚本自己的分发地址。注意不能用 GITHUB_REPO 拼 —— 那个指的是二进制所在的仓
-# (Jimleerx/miaomiaowu),脚本本身是从 iluobei/miaomiaowuX 发出去的。
-SCRIPT_URL="https://raw.githubusercontent.com/iluobei/miaomiaowuX/main/quick-install.sh"
 PORT_RESULT=""
 ask_port() {
     local default="$1" value=""
@@ -102,218 +153,109 @@ ask_port() {
     PORT_RESULT="${value:-$default}"
 }
 
-# 安装函数
-install() {
-    echo "正在下载并安装妙妙屋X $VERSION ($ARCH)..."
+# 只操作本实例记录的 PID。目录和启动时间都匹配才发送信号，
+# 不能按进程名匹配 mmw、mmwx 或同机其他目录的实例。
+process_start() {
+    local stat
+    IFS= read -r stat 2>/dev/null < "/proc/$1/stat" || return 1
+    # 去掉 pid 和带括号的 comm，后面第 20 项是 starttime。
+    awk '{print $20}' <<< "${stat##*) }"
+}
 
-    # 下载
-    wget -q --show-progress "$DOWNLOAD_URL" -O mmw
+stop_instance() {
+    local pid started i
+    [ -f "$PID_FILE" ] || fail "缺少进程记录，请先确认此目录的实例已停止。"
+    read -r pid started < "$PID_FILE" || fail "进程记录无效。"
+    [[ "$pid" =~ ^[1-9][0-9]*$ && "$started" =~ ^[0-9]+$ ]] && [ "$pid" -gt 1 ] || fail "进程记录无效。"
+    [ -d "/proc/$pid" ] || return 0
+    [ "$(process_start "$pid")" = "$started" ] && [ "/proc/$pid/cwd" -ef . ] ||
+        fail "进程记录与当前目录不符，未停止任何服务。"
+    kill -TERM "$pid"
+    for ((i=0; i<150; i++)); do
+        [ -e "/proc/$pid/exe" ] && [ "$(process_start "$pid")" = "$started" ] || return 0
+        sleep 0.1
+    done
+    fail "妙妙屋 X 尚未停止，未替换程序。"
+}
 
-    # 赋予执行权限
-    chmod +x mmw
+start_instance() {
+    local pid started
+    PORT="$1" MMWX_DATA_DIR="$PWD/data" nohup ./mmwx </dev/null >>mmwx.log 2>&1 9<&- &
+    pid=$!
+    started=$(process_start "$pid") || return 1
+    printf '%s %s\n' "$pid" "$started" > "$PID_FILE"
+    sleep 2
+    kill -0 "$pid" 2>/dev/null && [ "$(process_start "$pid")" = "$started" ]
+}
 
-    # 创建数据目录
+install_or_update() {
+    local action="$1" saved_port=8080 old_version=""
+    if [ "$action" = update ]; then
+        [ ! -f "$PORT_FILE" ] || saved_port=$(cat "$PORT_FILE")
+        [ ! -f "$VERSION_FILE" ] || old_version=$(cat "$VERSION_FILE")
+    fi
+    ask_port "${PORT:-$saved_port}"
+    [[ "$PORT_RESULT" =~ ^[1-9][0-9]{0,4}$ ]] && [ "$PORT_RESULT" -le 65535 ] || fail "端口应为 1 到 65535。"
+    stage_release
+    if [ "$action" = update ]; then
+        cp -p ./mmwx "$STAGE/previous"
+        stop_instance
+        mv -f "$STAGE/previous" mmwx.bak
+    fi
     mkdir -p data
-
-    # 保存版本信息
-    echo "$VERSION" > "$VERSION_FILE"
-
-    # 询问端口号（支持非交互式环境）
-    echo ""
-    ask_port "${PORT:-8080}"
-    PORT="$PORT_RESULT"
-
-    # 保存端口配置
-    echo "$PORT" > "$PORT_FILE"
-
-    # 设置环境变量并运行
-    export PORT=$PORT
-    nohup ./mmw > mmw.log 2>&1 &
-
-    # 显示完成信息
-    echo ""
-    echo "✅ 安装完成！"
-    echo ""
-    echo "访问地址: http://localhost:$PORT"
-    echo ""
-    echo "更新版本:"
-    echo "  curl -sL https://raw.githubusercontent.com/${GITHUB_REPO}/main/quick-install.sh | bash -s update"
-    echo ""
-    echo "卸载:"
-    echo "  curl -sL https://raw.githubusercontent.com/${GITHUB_REPO}/main/quick-install.sh | bash -s uninstall"
-    echo ""
+    printf '%s\n' "$GITHUB_REPO" > "$PRODUCT_FILE"
+    mv -f "$STAGE/mmwx" mmwx
+    if ! start_instance "$PORT_RESULT"; then
+        if [ "$action" = update ]; then
+            mv -f mmwx.bak mmwx
+            printf '%s\n' "$old_version" > "$VERSION_FILE"
+            start_instance "$saved_port" || fail "已恢复原程序，启动失败，请检查 mmwx.log。"
+            fail "新版本启动失败，已恢复原程序。请检查 mmwx.log。"
+        fi
+        rm -f -- mmwx "$PID_FILE"
+        fail "启动失败，请检查 mmwx.log 后重新安装。"
+    fi
+    printf '%s\n' "$VERSION" > "$VERSION_FILE"
+    printf '%s\n' "$PORT_RESULT" > "$PORT_FILE"
+    echo "妙妙屋 X $VERSION 已启动，访问 http://localhost:$PORT_RESULT"
+    echo "更新请在此目录运行 curl -fsSL $SCRIPT_URL | bash -s -- update"
+    echo "卸载请在此目录运行 curl -fsSL $SCRIPT_URL | bash -s -- uninstall"
 }
 
-# 更新函数
-update() {
-    echo "正在更新妙妙屋X ($ARCH)..."
-    echo ""
-
-    # 检查是否已安装
-    if [ ! -f "mmw" ]; then
-        echo "❌ 未检测到已安装的 mmw，请先运行安装"
-        exit 1
-    fi
-
-    # 显示当前版本
-    if [ -f "$VERSION_FILE" ]; then
-        CURRENT_VERSION=$(cat "$VERSION_FILE")
-        echo "当前版本: $CURRENT_VERSION"
-    fi
-    echo "目标版本: $VERSION ($ARCH)"
-    echo ""
-
-    # 查找并停止运行中的进程
-    if pgrep -f "./mmw" > /dev/null; then
-        echo "停止运行中的服务..."
-        pkill -f "./mmw" || true
-        sleep 2
-    fi
-
-    # 备份当前版本
-    if [ -f "mmw" ]; then
-        echo "备份当前版本..."
-        cp mmw mmw.bak
-    fi
-
-    # 下载新版本
-    echo "下载新版本..."
-    wget -q --show-progress "$DOWNLOAD_URL" -O mmw
-
-    # 赋予执行权限
-    chmod +x mmw
-
-    # 保存版本信息
-    echo "$VERSION" > "$VERSION_FILE"
-
-    # 询问端口号（支持非交互式环境）
-    echo ""
-    # 尝试读取之前保存的端口号
-    SAVED_PORT=""
-    if [ -f "$PORT_FILE" ]; then
-        SAVED_PORT=$(cat "$PORT_FILE")
-    fi
-
-    ask_port "${PORT:-${SAVED_PORT:-8080}}"
-    PORT="$PORT_RESULT"
-
-    # 保存端口配置
-    echo "$PORT" > "$PORT_FILE"
-
-    # 设置环境变量并运行
-    export PORT=$PORT
-    nohup ./mmw > mmw.log 2>&1 &
-
-    echo ""
-    echo "✅ 更新完成！"
-    echo ""
-    echo "📦 版本: $VERSION"
-    echo "🌐 访问地址: http://localhost:$PORT"
-    echo ""
-    echo "运行服务:"
-    echo "  PORT=$PORT ./mmw"
-    echo ""
-    echo "后台运行:"
-    echo "  PORT=$PORT nohup ./mmw > mmw.log 2>&1 &"
-    echo ""
-    echo "如遇问题可回滚到备份版本:"
-    echo "  mv mmw.bak mmw"
-    echo ""
-}
-
-# 卸载函数
 uninstall() {
-    echo "正在卸载妙妙屋X..."
-    echo ""
-
-    # 检查是否已安装
-    if [ ! -f "mmw" ]; then
-        echo "❌ 未检测到已安装的 mmw"
-        exit 1
-    fi
-
-    # 显示当前版本
-    if [ -f "$VERSION_FILE" ]; then
-        CURRENT_VERSION=$(cat "$VERSION_FILE")
-        echo "当前版本: $CURRENT_VERSION"
-        echo ""
-    fi
-
-    # 查找并停止运行中的进程
-    if pgrep -f "./mmw" > /dev/null; then
-        echo "停止运行中的服务..."
-        pkill -f "./mmw" || true
-        sleep 2
-        echo "✓ 服务已停止"
-        echo ""
-    fi
-
-    # 询问是否保留配置和数据。
-    #
-    # 默认**保留** —— 数据删了不可恢复,而残留数据随时能再删。
-    # 从前这里无条件 KEEP_DATA=false,把外部传入的环境变量冲掉了:
-    # 下面非交互分支注释写着「检查环境变量」,但它读到的永远是刚被覆盖的 false,
-    # 于是管道式卸载(curl ... | bash -s uninstall,管道 = 非交互)会静默删光数据。
-    # install.sh 已经修过同一处,这个姊妹脚本当时漏了。
-    KEEP_DATA="${MMWX_KEEP_DATA:-${KEEP_DATA:-true}}"
+    local keep="${MMWX_KEEP_DATA:-${KEEP_DATA:-true}}" choice
     if [ -t 0 ]; then
-        # 交互式环境
-        echo "是否保留配置和数据？"
-        echo "  1) 完全删除（删除所有文件和数据）"
-        echo "  2) 保留数据（保留 data 目录和订阅文件）"
-        read -p "请选择 (1/2，默认 2): " CHOICE
-
-        if [ "$CHOICE" = "1" ]; then
-            KEEP_DATA=false
-        else
-            KEEP_DATA=true
-        fi
-    else
-        # 非交互式:沿用上面从 MMWX_KEEP_DATA / KEEP_DATA 解析出的值(默认 true)。
-        # 要在非交互下彻底删除,显式传 MMWX_KEEP_DATA=false。
-        if [ "$KEEP_DATA" = "true" ]; then
-            echo "保留数据模式"
-        else
-            echo "完全删除模式"
-        fi
+        read -r -p "1 删除程序和数据，2 仅删除程序（默认 2） " choice
+        keep=true
+        if [ "$choice" = 1 ]; then keep=false; fi
     fi
-    echo ""
-
-    # 删除主程序和版本文件
-    echo "删除程序文件..."
-    rm -f mmw mmw.bak "$VERSION_FILE" "$PORT_FILE" mmw.log
-    echo "✓ 程序文件已删除"
-    echo ""
-
-    # 根据选择删除或保留数据
-    if [ "$KEEP_DATA" = "false" ]; then
-        echo "删除数据和配置..."
-        rm -rf data/ subscribes/
-        echo "✓ 数据和配置已删除"
-        echo ""
-        echo "✅ 卸载完成！所有文件已删除"
+    stop_instance
+    rm -f -- mmwx mmwx.bak "$PID_FILE" "$VERSION_FILE" "$PORT_FILE" mmwx.log
+    if [ "$keep" = false ]; then
+        rm -rf -- data subscribes
+        rm -f -- "$PRODUCT_FILE"
+        echo "已删除此目录中的妙妙屋 X 和数据。"
     else
-        echo "保留数据目录: data/"
-        echo "保留订阅目录: subscribes/"
-        echo ""
-        echo "✅ 卸载完成！配置和数据已保留"
-        echo ""
-        echo "如需重新安装:"
-        echo "  curl -sL https://raw.githubusercontent.com/${GITHUB_REPO}/main/quick-install.sh | bash"
+        echo "已卸载妙妙屋 X，保留 data、subscribes 和产品标记，便于重新安装。"
     fi
-    echo ""
 }
 
-# 主函数
 main() {
-    if [ "$1" = "update" ]; then
-        update
-    elif [ "$1" = "uninstall" ]; then
+    local action="${1:-install}"
+    case "$action" in
+        install|update|uninstall) ;;
+        *) fail "用法：bash quick-install.sh [install|update|uninstall]" ;;
+    esac
+    check_installation "$action"
+    [ "$(uname -s)" = Linux ] && [ -r /proc/self/stat ] || fail "仅支持 Linux。"
+    exec 9< .
+    flock -n 9 || fail "无法锁定当前目录，请确认已安装 flock 且没有其他安装任务。"
+    check_installation "$action"
+    if [ "$action" = uninstall ]; then
         uninstall
     else
-        install
+        install_or_update "$action"
     fi
 }
 
-# 运行主函数
 main "$@"
